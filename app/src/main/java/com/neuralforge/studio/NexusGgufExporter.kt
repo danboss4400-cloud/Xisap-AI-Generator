@@ -51,7 +51,7 @@ object NexusGgufExporter {
         data class Strings(val values: List<String>) : MetaValue
     }
 
-    private data class Tensor(val name: String, val dimensions: LongArray, val values: FloatArray, val relativeOffset: Long)
+    private data class Tensor(val name: String, val dimensions: LongArray, val relativeOffset: Long)
 
     fun export(context: Context, modelName: String, weights: Weights): Result<String> = runCatching {
         require(modelName.isNotBlank()) { "Имя модели пустое" }
@@ -65,8 +65,8 @@ object NexusGgufExporter {
         val inputOffset = 0L
         val outputOffset = align(inputBytes.size.toLong(), ALIGNMENT)
         val tensors = listOf(
-            Tensor("nexus.token_embedding.weight", longArrayOf(weights.vocabSize.toLong(), weights.hiddenSize.toLong()), weights.input, inputOffset),
-            Tensor("nexus.output.weight", longArrayOf(weights.vocabSize.toLong(), weights.hiddenSize.toLong()), weights.output, outputOffset)
+            Tensor("nexus.token_embedding.weight", longArrayOf(weights.vocabSize.toLong(), weights.hiddenSize.toLong()), inputOffset),
+            Tensor("nexus.output.weight", longArrayOf(weights.vocabSize.toLong(), weights.hiddenSize.toLong()), outputOffset)
         )
         val tokens = (0 until weights.vocabSize).map { index ->
             when (index) {

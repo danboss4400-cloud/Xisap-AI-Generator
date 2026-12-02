@@ -194,7 +194,7 @@ fun NeuralForgeScreen() {
     var temperature by remember { mutableFloatStateOf(.7f) }
     val androidContext = LocalContext.current
     var exportBusy by remember { mutableStateOf(false) }
-    var exportStatus by remember { mutableStateOf("GGUF сохранит фактические маленькие веса демо-модели в custom Nexus GGUF, не в Llama/llama.cpp формат.") }
+    var exportStatus by remember { mutableStateOf("GGUF сохранит фактические 16K параметров демо-модели. Поле масштаба — только оценка и не меняет размер весов.") }
 
     fun log(message: String) {
         logs.add(0, message)
@@ -428,7 +428,7 @@ fun NeuralForgeScreen() {
                         OutlinedTextField(prompt, { prompt = it }, label = { Text("Промпт") }, modifier = Modifier.fillMaxWidth())
                         Text("Temperature: ${"%.2f".format(temperature)}"); Slider(temperature, { temperature = it }, valueRange = .1f..1.5f)
                         Button(onClick = { output = engine.generate(prompt, 80, temperature) }, modifier = Modifier.fillMaxWidth()) { Text("Сгенерировать") }
-                        Text("Продолжение создаёт маленькая символьная демо-модель, не настроенная большая модель.", fontSize = 11.sp, color = Color.Gray)
+                        Text("Демо-модель: 128×64 + 64×128 = 16 384 F32 параметра. Выбранные 50M/1B — только оценка, не размер реальных весов.", fontSize = 11.sp, color = Color.Gray)
                         Button(enabled = !exportBusy, onClick = {
                             exportBusy = true
                             scope.launch {
@@ -449,6 +449,7 @@ fun NeuralForgeScreen() {
                         }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.FileDownload, null); Spacer(Modifier.width(8.dp)); Text(if (exportBusy) "Экспортирую…" else "Экспортировать настоящий GGUF v3")
                         }
+                        Text("Экспорт создаёт custom GGUF v3 architecture 'nexus'. llama.cpp не запустит его без Nexus runtime.", fontSize = 11.sp, color = Color.Gray)
                         Text(exportStatus, fontSize = 11.sp, color = Color.Gray)
                         Card(Modifier.fillMaxSize()) { Text(output.ifEmpty { "Здесь появится ответ модели…" }, Modifier.padding(16.dp), fontFamily = FontFamily.Monospace) }
                     }
