@@ -65,7 +65,7 @@ object NexusGgufExporter {
         val inputOffset = 0L
         val outputOffset = align(inputBytes.size.toLong(), ALIGNMENT)
         val tensors = listOf(
-            Tensor("nexus.token_embedding.weight", longArrayOf(weights.hiddenSize.toLong(), weights.vocabSize.toLong()), weights.input, inputOffset),
+            Tensor("nexus.token_embedding.weight", longArrayOf(weights.vocabSize.toLong(), weights.hiddenSize.toLong()), weights.input, inputOffset),
             Tensor("nexus.output.weight", longArrayOf(weights.vocabSize.toLong(), weights.hiddenSize.toLong()), weights.output, outputOffset)
         )
         val tokens = (0 until weights.vocabSize).map { index ->
