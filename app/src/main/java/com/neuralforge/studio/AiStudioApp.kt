@@ -26,6 +26,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -107,6 +109,14 @@ class MicroNeuralEngine {
         return (loss / count.coerceAtLeast(1)) to (correct.toFloat() / count.coerceAtLeast(1))
     }
 
+    @Synchronized fun exportWeights(): NexusGgufExporter.Weights {
+        val input = FloatArray(vocabSize * hiddenSize)
+        val output = FloatArray(hiddenSize * vocabSize)
+        for (row in 0 until vocabSize) w1[row].copyInto(input, row * hiddenSize)
+        for (row in 0 until hiddenSize) w2[row].copyInto(output, row * vocabSize)
+        return NexusGgufExporter.Weights(vocabSize, hiddenSize, input, output)
+    }
+
     @Synchronized fun generate(prompt: String, maxTokens: Int = 70, temp: Float = .7f): String {
         if (prompt.isEmpty()) return ""
         val result = StringBuilder(prompt); var current = prompt.last()
@@ -182,6 +192,9 @@ fun NeuralForgeScreen() {
     var prompt by remember { mutableStateOf("Привет") }
     var output by remember { mutableStateOf("") }
     var temperature by remember { mutableFloatStateOf(.7f) }
+    val androidContext = LocalContext.current
+    var exportBusy by remember { mutableStateOf(false) }
+    var exportStatus by remember { mutableStateOf("GGUF сохранит фактические маленькие веса демо-модели в custom Nexus GGUF, не в Llama/llama.cpp формат.") }
 
     fun log(message: String) {
         logs.add(0, message)
@@ -352,7 +365,7 @@ fun NeuralForgeScreen() {
                                         val content = withContext(Dispatchers.IO) {
                                             val json = JSONObject().put("model", teacherModel).put("messages", JSONArray().put(JSONObject().put("role", "system").put("content", "Создай пять обучающих пар. Каждая строка строго Q: вопрос | A: ответ")).put(JSONObject().put("role", "user").put("content", text.take(1800))))
                                             val requestBuilder = Request.Builder().url(endpoint).post(json.toString().toRequestBody("application/json".toMediaType()))
-                                            if (apiKey.isNotBlank()) requestBuilder.header("Authorization", "Bearer $apiKey")
+                                                                                        if (apiKey.isNotBlank()) requestBuilder.header("Authorization", "Bearer $apiKey")
                                             client.newCall(requestBuilder.build()).execute().use { response ->
                                                 val responseBody = response.body?.string().orEmpty()
                                                 if (!response.isSuccessful) error("API HTTP ${response.code}: ${responseBody.take(250)}")
@@ -416,6 +429,27 @@ fun NeuralForgeScreen() {
                         Text("Temperature: ${"%.2f".format(temperature)}"); Slider(temperature, { temperature = it }, valueRange = .1f..1.5f)
                         Button(onClick = { output = engine.generate(prompt, 80, temperature) }, modifier = Modifier.fillMaxWidth()) { Text("Сгенерировать") }
                         Text("Продолжение создаёт маленькая символьная демо-модель, не настроенная большая модель.", fontSize = 11.sp, color = Color.Gray)
+                        Button(enabled = !exportBusy, onClick = {
+                            exportBusy = true
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    NexusGgufExporter.export(androidContext, "NexusAI-${formatParamLabel(params)}", engine.exportWeights())
+                                }
+                                result.onSuccess { path ->
+                                    exportStatus = "Экспортирован валидный GGUF v3 для custom architecture 'nexus': $path. Это не Llama модель."
+                                    log("[GGUF] $exportStatus")
+                                    Toast.makeText(androidContext, "GGUF сохранён: $path", Toast.LENGTH_LONG).show()
+                                }.onFailure { error ->
+                                    exportStatus = "Ошибка GGUF экспорта: ${error.message}"
+                                    log("[GGUF ERROR] ${error.message}")
+                                    Toast.makeText(androidContext, exportStatus, Toast.LENGTH_LONG).show()
+                                }
+                                exportBusy = false
+                            }
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.FileDownload, null); Spacer(Modifier.width(8.dp)); Text(if (exportBusy) "Экспортирую…" else "Экспортировать настоящий GGUF v3")
+                        }
+                        Text(exportStatus, fontSize = 11.sp, color = Color.Gray)
                         Card(Modifier.fillMaxSize()) { Text(output.ifEmpty { "Здесь появится ответ модели…" }, Modifier.padding(16.dp), fontFamily = FontFamily.Monospace) }
                     }
                     else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
