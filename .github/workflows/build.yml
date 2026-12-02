@@ -3,6 +3,8 @@ name: Build NexusAI Studio Core APK
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'dist/**'
   workflow_dispatch:
 
 permissions:
