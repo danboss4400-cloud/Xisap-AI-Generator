@@ -8,7 +8,7 @@ Standalone Android Studio project for a small on-device character-level demo eng
 gradle :app:assembleDebug
 ```
 
-Or run the **Build NexusAI Studio Core APK** GitHub Actions workflow and download the `NexusAI-Studio-Core-debug` artifact.
+Or download the debug APK from `dist/app-debug.apk`, run the **Build NexusAI Studio Core APK** GitHub Actions workflow, or use the public repository release/artifact.
 
 ## Important limitations
 
