@@ -27,6 +27,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -195,6 +197,8 @@ fun NeuralForgeScreen() {
     val androidContext = LocalContext.current
     var exportBusy by remember { mutableStateOf(false) }
     var exportStatus by remember { mutableStateOf("GGUF сохранит фактические 16K параметров демо-модели. Поле масштаба — только оценка и не меняет размер весов.") }
+    var importBusy by remember { mutableStateOf(false) }
+    var importStatus by remember { mutableStateOf("Импорт ещё не выполнялся. Выбери готовый .gguf для копии в Downloads.") }
 
     fun log(message: String) {
         logs.add(0, message)
@@ -204,6 +208,31 @@ fun NeuralForgeScreen() {
         params = value.coerceAtLeast(.01)
         paramText = if (params >= 10) params.toLong().toString() else "%.2f".format(params)
         sliderPos = log10(params).toFloat().coerceIn(-2f, 5f)
+    }
+
+    val ggufPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) {
+            importStatus = "Файл не выбран"
+        } else {
+            importBusy = true
+            scope.launch {
+                val outcome = withContext(Dispatchers.IO) {
+                    GgufFileIo.inspect(androidContext, uri).mapCatching { summary ->
+                        summary to GgufFileIo.importToDownloads(androidContext, uri, summary).getOrThrow()
+                    }
+                }
+                outcome.onSuccess { (summary, path) ->
+                    importStatus = "Скопирован ${summary.fileName}: arch=${summary.architecture}, GGUF v${summary.version}, тензоров ${summary.tensorCount}, metadata ${summary.metadataCount}, ${summary.sizeBytes / (1024 * 1024)} МБ → $path. Байты не изменены."
+                    log("[GGUF IMPORT] $importStatus")
+                    Toast.makeText(androidContext, "Сохранено: $path", Toast.LENGTH_LONG).show()
+                }.onFailure { error ->
+                    importStatus = "Ошибка импорта: ${error.message}"
+                    log("[GGUF IMPORT ERROR] ${error.message}")
+                    Toast.makeText(androidContext, importStatus, Toast.LENGTH_LONG).show()
+                }
+                importBusy = false
+            }
+        }
     }
 
     val weightMb = params * (quant.bits / 8.0) * arch.memMultiplier
@@ -423,12 +452,22 @@ fun NeuralForgeScreen() {
                         }
                         LazyColumn(Modifier.fillMaxSize().background(Color(0xFF090C10), RoundedCornerShape(8.dp)).padding(8.dp)) { items(logs) { Text(it, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = Color(0xFF8B949E)) } }
                     }
-                    3 -> Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    3 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Локальная генерация (символьное демо)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         OutlinedTextField(prompt, { prompt = it }, label = { Text("Промпт") }, modifier = Modifier.fillMaxWidth())
                         Text("Temperature: ${"%.2f".format(temperature)}"); Slider(temperature, { temperature = it }, valueRange = .1f..1.5f)
                         Button(onClick = { output = engine.generate(prompt, 80, temperature) }, modifier = Modifier.fillMaxWidth()) { Text("Сгенерировать") }
                         Text("Демо-модель: 128×64 + 64×128 = 16 384 F32 параметра. Выбранные 50M/1B — только оценка, не размер реальных весов.", fontSize = 11.sp, color = Color.Gray)
+                        HorizontalDivider()
+                        Text("GGUF для llama.cpp / Ollama / LM Studio", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("Выбери готовый .gguf (Llama, Mistral, Qwen). Файл копируется байт-в-байт в Downloads: архитектура, тензоры и tokenizer не меняются, поэтому он открывается в обычных GGUF-программах.", fontSize = 11.sp, color = Color.Gray)
+                        Button(enabled = !importBusy, onClick = { ggufPicker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.FileOpen, null); Spacer(Modifier.width(8.dp)); Text(if (importBusy) "Копирую…" else "Выбрать .gguf и сохранить в Downloads")
+                        }
+                        Text(importStatus, fontSize = 11.sp, color = Color.Gray)
+                        HorizontalDivider()
+                        Text("Веса демо-движка (custom nexus, не llama.cpp)", fontWeight = FontWeight.Bold)
+                        Text("Этот блок сериализует 16 384 веса демо-модели в собственный контейнер nexus. Обычные GGUF-рантаймы его не загрузят.", fontSize = 11.sp, color = Color.Gray)
                         Button(enabled = !exportBusy, onClick = {
                             exportBusy = true
                             scope.launch {
@@ -447,9 +486,8 @@ fun NeuralForgeScreen() {
                                 exportBusy = false
                             }
                         }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.FileDownload, null); Spacer(Modifier.width(8.dp)); Text(if (exportBusy) "Экспортирую…" else "Экспортировать настоящий GGUF v3")
+                            Icon(Icons.Default.FileDownload, null); Spacer(Modifier.width(8.dp)); Text(if (exportBusy) "Экспортирую…" else "Экспортировать веса демо-модели (nexus)")
                         }
-                        Text("Экспорт создаёт custom GGUF v3 architecture 'nexus'. llama.cpp не запустит его без Nexus runtime.", fontSize = 11.sp, color = Color.Gray)
                         Text(exportStatus, fontSize = 11.sp, color = Color.Gray)
                         Card(Modifier.fillMaxSize()) { Text(output.ifEmpty { "Здесь появится ответ модели…" }, Modifier.padding(16.dp), fontFamily = FontFamily.Monospace) }
                     }
