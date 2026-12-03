@@ -553,17 +553,23 @@ fun NeoForgeApp() {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = {
-                                    if (corpusText.isBlank()) { log("[TRAIN] Корпус пуст"); return@Button }
-                                    val model = ensureModel(continued = false)
-                                    scope.launch { trainOnCorpus(model, epochs, "Обычное обучение") }
+                                    if (corpusText.isBlank()) {
+                                        log("[TRAIN] Корпус пуст")
+                                    } else {
+                                        val model = ensureModel(continued = false)
+                                        scope.launch { trainOnCorpus(model, epochs, "Обычное обучение") }
+                                    }
                                 },
                                 enabled = !progress.running && !aiBusy, modifier = Modifier.weight(1f)
                             ) { Icon(Icons.Default.PlayArrow, null); Text("Старт") }
                             OutlinedButton(
                                 onClick = {
-                                    if (corpusText.isBlank()) { log("[TRAIN] Корпус пуст"); return@Button }
-                                    val model = ensureModel(continued = true)
-                                    scope.launch { trainOnCorpus(model, epochs, "Дообучение") }
+                                    if (corpusText.isBlank()) {
+                                        log("[TRAIN] Корпус пуст")
+                                    } else {
+                                        val model = ensureModel(continued = true)
+                                        scope.launch { trainOnCorpus(model, epochs, "Дообучение") }
+                                    }
                                 },
                                 enabled = !progress.running && !aiBusy, modifier = Modifier.weight(1f)
                             ) { Icon(Icons.Default.RestartAlt, null); Text("Дообучить") }
@@ -591,12 +597,13 @@ fun NeoForgeApp() {
                         }
                         Button(onClick = {
                             val sample = buildChunks(corpusText, 64).firstOrNull()
-                            if (sample == null) { log("[CHECK] Нужен текст"); return@Button }
+                            if (sample == null) { log("[CHECK] Нужен текст") } else {
                             scope.launch {
                                 val report = withContext(Dispatchers.Default) {
                                     (modelRef.value ?: NexusModel(NexusConfig(contextLength = 64))).gradientCheck(sample)
                                 }
                                 log("[GRADIENT CHECK]\n$report")
+                            }
                             }
                         }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.CheckCircle, null); Spacer(Modifier.width(8.dp)); Text("Проверить градиенты численно")
@@ -619,14 +626,17 @@ fun NeoForgeApp() {
                         Slider(temperature, { temperature = it }, valueRange = 0.1f..1.5f)
                         Button(onClick = {
                             val model = modelRef.value
-                            if (model == null) { generation = "Модель не обучена"; return@Button }
-                            scope.launch {
-                                val result = withContext(Dispatchers.Default) {
-                                    val ids = NexusTokenizer.encodeWithBos(inferencePrompt, model.config.contextLength)
-                                    NexusTokenizer.decode(model.generate(ids.toList(), 80, temperature))
+                            if (model == null) {
+                                generation = "Модель не обучена"
+                            } else {
+                                scope.launch {
+                                    val result = withContext(Dispatchers.Default) {
+                                        val ids = NexusTokenizer.encodeWithBos(inferencePrompt, model.config.contextLength)
+                                        NexusTokenizer.decode(model.generate(ids.toList(), 80, temperature))
+                                    }
+                                    generation = result
+                                    log("[INFER] Сгенерировано ${result.length} символов")
                                 }
-                                generation = result
-                                log("[INFER] Сгенерировано ${result.length} символов")
                             }
                         }, modifier = Modifier.fillMaxWidth()) { Text("Сгенерировать") }
                         Card(Modifier.fillMaxWidth()) {
@@ -654,17 +664,20 @@ fun NeoForgeApp() {
                         Text("GGUF экспортируется с именем «$modelName» — оно попадёт в general.name, и его видно в llama.cpp/Ollama.", fontSize = 12.sp, color = Color.Gray)
                         Button(onClick = {
                             val model = modelRef.value
-                            if (model == null) { exportStatus = "Сначала обучи или загрузи модель"; return@Button }
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) { NexusGgufWriter.export(context, model, modelName) }
-                                result.onSuccess { path ->
-                                    val size = NexusGgufWriter.lastExportBytes
-                                    exportStatus = "Сохранено: $path (${size / (1024 * 1024)} МБ)"
-                                    log("[GGUF EXPORT] $exportStatus")
-                                    Toast.makeText(context, "GGUF сохранён", Toast.LENGTH_LONG).show()
-                                }.onFailure { error ->
-                                    exportStatus = "Ошибка экспорта: ${error.message}"
-                                    log("[GGUF EXPORT ERROR] ${error.message}")
+                            if (model == null) {
+                                exportStatus = "Сначала обучи или загрузи модель"
+                            } else {
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) { NexusGgufWriter.export(context, model, modelName) }
+                                    result.onSuccess { path ->
+                                        val size = NexusGgufWriter.lastExportBytes
+                                        exportStatus = "Сохранено: $path (${size / (1024 * 1024)} МБ)"
+                                        log("[GGUF EXPORT] $exportStatus")
+                                        Toast.makeText(context, "GGUF сохранён", Toast.LENGTH_LONG).show()
+                                    }.onFailure { error ->
+                                        exportStatus = "Ошибка экспорта: ${error.message}"
+                                        log("[GGUF EXPORT ERROR] ${error.message}")
+                                    }
                                 }
                             }
                         }, modifier = Modifier.fillMaxWidth()) {
