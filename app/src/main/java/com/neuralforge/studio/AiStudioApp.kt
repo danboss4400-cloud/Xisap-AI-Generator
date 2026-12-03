@@ -439,62 +439,6 @@ fun NeoForgeApp() {
         }
     }
 
-    fun parsedPrompt(): String {
-        val first = corpus.firstOrNull()?.preview?.take(60)
-        return first?.let { it } ?: aiTopic.ifBlank { "Привет" }
-    }
-
-    /**
-     * Agentic loop: AI генерирует данные → обучение → модель генерирует ответ →
-     * AI проверяет и поправляет → исправления идут в корпус → повтор.
-     */
-    val runAgentCycle: () -> Unit = {
-        if (aiTopic.isBlank()) {
-            aiStage = "Для agent-режима нужна тема"
-        } else if (corpusText.isBlank() && apiEndpoint.isBlank()) {
-            aiStage = "Добавь файлы или укажи API endpoint"
-        } else {
-            aiBusy = true
-            scope.launch {
-                try {
-                    val model = ensureModel(continued = true)
-                    for (round in 1..agentRounds) {
-                        if (aiTopic.isNotBlank()) {
-                            aiStage = "Раунд $round/$agentRounds • AI собирает данные"
-                            val instruction = renderAiInstruction(aiTopic, AI_REQUEST_COUNT)
-                            val content = callAi(instruction, "Тема: $aiTopic. Выполни инструкцию.") { aiStage = "Раунд $round • $it" }
-                            val parsed = parseAiSamples(content)
-                            parsed.forEach { addCorpusSample(it.first, it.second) }
-                            log("[AGENT] Раунд $round: AI дал ${parsed.size} примеров")
-                        }
-                        aiStage = "Раунд $round/$agentRounds • обучение"
-                        val chunkCount = rebuildChunks().size
-                        if (chunkCount == 0) { log("[AGENT] Недостаточно текста, раунд пропущен"); break }
-                        trainOnCorpus(model, 1, "Раунд $round/$agentRounds", maxSteps = agentStepsPerRound)
-
-                        val samplePrompt = parsedPrompt()
-                        val answer = withContext(Dispatchers.Default) {
-                            NexusTokenizer.decode(model.generate(NexusTokenizer.encodeWithBos(samplePrompt, model.config.contextLength).toList(), 70, 0.7f))
-                        }
-                        log("[AGENT] Раунд $round • ответ модели: ${answer.take(140)}")
-
-                        if (agentCritique && apiEndpoint.isNotBlank()) {
-                            aiStage = "Раунд $round/$agentRounds • AI проверяет и поправляет"
-                            val critiqueInstruction = "Ты — рецензент 학습ных данных. Ниже ответ маленькой модели по теме «$aiTopic». Найди фактические ошибки и запиши ${AI_REQUEST_COUNT} исправленных обучающих примеров. Формат каждой строки строго: Q: <вопрос> | A: <верный ответ>."
-                            val critique = callAi(critiqueInstruction, "Ответ модели: $answer\nТема: $aiTopic") { aiStage = "Раунд $round • $it" }
-                            val fixed = parseAiSamples(critique)
-                            fixed.forEach { addCorpusSample("Поправка: ${it.first.removePrefix("Вопрос: ").take(40)}", it.second) }
-                            log("[AGENT] Раунд $round • AI внёс ${fixed.size} поправок, корпус ${corpusText.length} символов")
-                        }
-                    }
-                    aiStage = "Agent-цикл завершён (раундов: $agentRounds)"
-                } finally {
-                    aiBusy = false
-                }
-            }
-        }
-    }
-
     Scaffold(topBar = {
         TopAppBar(title = {
             Column {
