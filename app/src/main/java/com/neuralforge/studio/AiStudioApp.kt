@@ -25,7 +25,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -34,8 +36,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 private data class CorpusFile(val name: String, val characters: Int, val preview: String)
@@ -53,6 +59,24 @@ private data class TrainingProgress(
     val message: String = "Готов к запуску"
 )
 private data class ModelSpec(val label: String, val detail: String, val dim: Int, val layers: Int, val heads: Int, val ffn: Int)
+
+/** Full instruction template sent to the AI API so it produces clean training pairs. */
+private const val AI_INSTRUCTION_TEMPLATE = """Ты — генератор обучающих данных. По теме «%s» создай ровно %d независимых обучающих примеров для маленькой языковой модели.
+
+Формат каждого примера — одна строка, строго так:
+Q: <вопрос по теме, 5-25 слов> | A: <точный ответ, 1-3 предложения>
+
+Требования:
+- язык — русский, если тема не требует другого;
+- только достоверные факты, без выдумок и без маркетинга;
+- никаких повторов, markdown, нумерации, код-блоков и вступлений;
+- ответ должен быть самодостаточным и законченным;
+- выведи только строки примеров, ничего больше."""
+
+private const val AI_REQUEST_COUNT = 12
+
+private fun renderAiInstruction(topic: String, count: Int): String =
+    String.format(AI_INSTRUCTION_TEMPLATE, topic.ifBlank { "общие знания" }, count)
 
 private val MODEL_PRESETS = listOf(
     ModelSpec("Tiny 0.8M", "dim 128, 4 слоя — обучение на телефоне реальное", 128, 4, 4, 256),
@@ -89,11 +113,72 @@ fun NeoForgeApp() {
     var exportStatus by remember { mutableStateOf("Экспорт ещё не выполнялся") }
     var importInfo by remember { mutableStateOf("Импорт .gguf — байт-в-байт копирование в Downloads") }
 
+    var apiEndpoint by remember { mutableStateOf("https://anyrouter.dev/v1/chat/completions") }
+    var apiKey by remember { mutableStateOf("") }
+    var apiModel by remember { mutableStateOf("gpt-4o-mini") }
+    var aiTopic by remember { mutableStateOf("") }
+    var aiBusy by remember { mutableStateOf(false) }
+    var aiStage by remember { mutableStateOf("AI-генератор датасета готов") }
+    var aiLastResult by remember { mutableStateOf("") }
+    var aiSamplesTotal by remember { mutableIntStateOf(0) }
+    val clipboard = LocalClipboardManager.current
+
     val modelRef = remember { mutableStateOf<NexusModel?>(null) }
 
     fun log(message: String) {
         logs.add(0, message)
         if (logs.size > 150) logs.removeAt(logs.lastIndex)
+    }
+
+    fun addCorpusSample(title: String, body: String) {
+        val sample = "$title\n$body"
+        corpus.add(CorpusFile(title.take(48), sample.length, sample.take(120)))
+        corpusText += (if (corpusText.isEmpty()) "" else "\n") + sample
+        aiSamplesTotal++
+    }
+
+    val runAiGenerator: () -> Unit = {
+        if (aiTopic.isBlank()) { aiStage = "Введи тему — без неё AI не поймёт, что генерировать"; return@runAiGenerator }
+        if (apiEndpoint.isBlank()) { aiStage = "Укажи API endpoint (OpenAI-совместимый)"; return@runAiGenerator }
+        aiBusy = true
+        aiStage = "Отправляю инструкцию в ${apiModel}…"
+        aiLastResult = ""
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val instruction = renderAiInstruction(aiTopic, AI_REQUEST_COUNT)
+                    val payload = JSONObject().apply {
+                        put("model", apiModel)
+                        put("messages", JSONArray().apply {
+                            put(JSONObject().put("role", "system").put("content", instruction))
+                            put(JSONObject().put("role", "user").put("content", "Тема: $aiTopic. Выполни инструкцию."))
+                        })
+                    }
+                    val builder = Request.Builder().url(apiEndpoint).post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    if (apiKey.isNotBlank()) builder.header("Authorization", "Bearer $apiKey")
+                    val response = client.newCall(builder.build()).execute()
+                    val bodyText = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) error("HTTP ${response.code}: ${bodyText.take(200)}")
+                    JSONObject(bodyText).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+                }
+            }
+            result.onSuccess { content ->
+                val parsed = parseAiSamples(content)
+                if (parsed.isEmpty()) {
+                    aiStage = "AI ответил, но примеры не разобраны — проверь формат ответа"
+                    log("[AI API] Ответ без примеров: ${content.take(200)}")
+                } else {
+                    parsed.forEach { addCorpusSample(it.first, it.second) }
+                    aiLastResult = "Добавлено примеров: ${parsed.size} • всего сгенерировано AI: $aiSamplesTotal"
+                    aiStage = "Готово: ${parsed.size} примеров добавлено в корпус"
+                    log("[AI API] Тема '$aiTopic': получено ${parsed.size} примеров, корпус ${corpusText.length} символов")
+                }
+            }.onFailure { error ->
+                aiStage = "Ошибка AI API: ${error.message}"
+                log("[AI API ERROR] ${error.message}")
+            }
+            aiBusy = false
+        }
     }
 
     LaunchedEffect(networkAction) {
@@ -175,6 +260,7 @@ fun NeoForgeApp() {
                 Row(Modifier.padding(12.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Box(Modifier.size(12.dp).background(when {
                         progress.running -> Color(0xFF00E676)
+                        aiBusy -> Color(0xFF7C4DFF)
                         internetOnline == false -> Color(0xFFFFAB40)
                         internetOnline == true -> Color(0xFF00E5FF)
                         else -> Color.Gray
@@ -183,11 +269,12 @@ fun NeoForgeApp() {
                         Text(
                             when {
                                 progress.running -> "Идёт обучение"
+                                aiBusy -> "AI создаёт датасет"
                                 else -> "Ожидание"
                             },
                             fontWeight = FontWeight.Bold, fontSize = 13.sp
                         )
-                        Text(statusNote, fontSize = 11.sp, color = Color.Gray)
+                        Text(if (aiBusy) aiStage else statusNote, fontSize = 11.sp, color = Color.Gray, maxLines = 2)
                     }
                     TextButton(onClick = { networkAction++ }) { Text("Проверить сеть") }
                 }
@@ -195,7 +282,33 @@ fun NeoForgeApp() {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
                     0 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("1. Локальный корпус (офлайн)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("1. AI-генератор датасета (по API)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("Впиши тему: приложение отправит полную инструкцию в любой OpenAI-совместимый endpoint (AnyRouter, OpenRouter, DeepSeek, локальный Ollama) и разложит ответ в обучающие пары. Ключ необязателен — если пустой, заголовок Authorization не отправляется.", fontSize = 12.sp, color = Color.Gray)
+                        OutlinedTextField(apiEndpoint, { apiEndpoint = it }, label = { Text("API endpoint") }, modifier = Modifier.fillMaxWidth())
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(apiKey, { apiKey = it }, label = { Text("API key (опц.)") }, modifier = Modifier.weight(1f))
+                            OutlinedTextField(apiModel, { apiModel = it }, label = { Text("Модель") }, modifier = Modifier.weight(0.8f))
+                        }
+                        OutlinedTextField(aiTopic, { aiTopic = it }, label = { Text("Тема для обучения") }, supportingText = { Text("Например: история Древнего Рима, основы Python, финансы для начинающих") }, modifier = Modifier.fillMaxWidth())
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(onClick = { runAiGenerator() }, enabled = !aiBusy, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(8.dp)); Text(if (aiBusy) "Генерирую…" else "Сгенерировать датасет")
+                            }
+                            OutlinedButton(onClick = {
+                                clipboard.setText(AnnotatedString(renderAiInstruction(aiTopic.ifBlank { "общие знания" }, AI_REQUEST_COUNT)))
+                                aiStage = "Инструкция скопирована в буфер обмена"
+                            }) { Text("Копировать инструкцию") }
+                        }
+                        Text("Статус: $aiStage", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        if (aiLastResult.isNotBlank()) Text(aiLastResult, fontSize = 12.sp, color = Color(0xFF00E676))
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Полная инструкция, которая уходит в AI ($AI_REQUEST_COUNT примеров):", fontSize = 11.sp, color = Color.Gray)
+                                Text(renderAiInstruction(aiTopic.ifBlank { "общие знания" }, AI_REQUEST_COUNT), fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = Color(0xFF8B949E))
+                            }
+                        }
+                        HorizontalDivider()
+                        Text("2. Локальный корпус (офлайн)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         Text("Выбери .txt / .md / .json файлы. Весь текст остаётся на телефоне: копируется в память приложения и используется только для обучения. Лимит — 6 000 000 символов, чтобы не поймать OOM.", fontSize = 12.sp, color = Color.Gray)
                         Button(onClick = { filePicker.launch(arrayOf("text/plain", "text/markdown", "application/json", "text/*")) }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.NoteAdd, null); Spacer(Modifier.width(8.dp)); Text("Прикрепить текстовые файлы")
@@ -203,7 +316,8 @@ fun NeoForgeApp() {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             StatCard("Файлов", corpus.size.toString(), Modifier.weight(1f))
                             StatCard("Символов", formatCount(corpusText.length.toLong()), Modifier.weight(1f))
-                            StatCard("Примерных токенов", formatCount((corpusText.length * 1.05).toLong()), Modifier.weight(1f))
+                            StatCard("От AI", aiSamplesTotal.toString(), Modifier.weight(1f))
+                            StatCard("Токенов ~", formatCount((corpusText.length * 1.05).toLong()), Modifier.weight(1f))
                         }
                         corpus.forEach { file ->
                             Card(Modifier.fillMaxWidth()) {
@@ -227,6 +341,15 @@ fun NeoForgeApp() {
                             }) { Text("Добавить текст в корпус") }
                         }
                     }
+                        HorizontalDivider()
+                        Text("Живой лог операций", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Card(Modifier.fillMaxWidth().height(130.dp)) {
+                            Box(Modifier.fillMaxSize().background(Color(0xFF090C10), RoundedCornerShape(8.dp)).padding(8.dp)) {
+                                LazyColumn {
+                                    items(logs) { Text(it, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = Color(0xFF8B949E)) }
+                                }
+                            }
+                        }
 
                     1 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("2. Обучение transformer на CPU", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
@@ -328,6 +451,15 @@ fun NeoForgeApp() {
                             Icon(Icons.Default.CheckCircle, null); Spacer(Modifier.width(8.dp)); Text("Проверить градиенты численно")
                         }
                     }
+                        HorizontalDivider()
+                        Text("Живой лог операций", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Card(Modifier.fillMaxWidth().height(130.dp)) {
+                            Box(Modifier.fillMaxSize().background(Color(0xFF090C10), RoundedCornerShape(8.dp)).padding(8.dp)) {
+                                LazyColumn {
+                                    items(logs) { Text(it, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = Color(0xFF8B949E)) }
+                                }
+                            }
+                        }
 
                     2 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("3. Инференс обученной модели", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
@@ -468,6 +600,26 @@ private fun buildChunks(text: String, contextLength: Int): List<IntArray> {
         start += contextLength
     }
     return chunks
+}
+
+/**
+ * Parses AI output into training pairs. Accepts the strict `Q: ... | A: ...` lines, tolerates
+ * list bullets and code fences, and drops anything that is not a usable question/answer pair.
+ */
+private fun parseAiSamples(content: String): List<Pair<String, String>> {
+    val cleaned = content.replace("```", "")
+    val samples = ArrayList<Pair<String, String>>()
+    cleaned.lineSequence().forEach { raw ->
+        val line = raw.trim().trimStart('-', '*', '#', '>').trim()
+        if (!line.contains('|')) return@forEach
+        val parts = line.split('|', limit = 2)
+        if (parts.size != 2) return@forEach
+        val question = parts[0].substringAfter("Q:", parts[0]).trim().trimEnd(':').trim()
+        val answer = parts[1].substringAfter("A:", parts[1]).trim().trimEnd(':').trim()
+        if (question.length < 8 || answer.length < 12) return@forEach
+        samples.add("Вопрос: $question" to "Ответ: $answer")
+    }
+    return samples
 }
 
 private fun queryName(context: Context, uri: android.net.Uri): String? =
