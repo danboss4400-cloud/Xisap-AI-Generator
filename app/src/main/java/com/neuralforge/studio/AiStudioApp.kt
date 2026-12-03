@@ -138,8 +138,11 @@ fun NeoForgeApp() {
     }
 
     val runAiGenerator: () -> Unit = {
-        if (aiTopic.isBlank()) { aiStage = "Введи тему — без неё AI не поймёт, что генерировать"; return@runAiGenerator }
-        if (apiEndpoint.isBlank()) { aiStage = "Укажи API endpoint (OpenAI-совместимый)"; return@runAiGenerator }
+        if (aiTopic.isBlank()) {
+            aiStage = "Введи тему — без неё AI не поймёт, что генерировать"
+        } else if (apiEndpoint.isBlank()) {
+            aiStage = "Укажи API endpoint (OpenAI-совместимый)"
+        } else {
         aiBusy = true
         aiStage = "Отправляю инструкцию в ${apiModel}…"
         aiLastResult = ""
@@ -178,6 +181,7 @@ fun NeoForgeApp() {
                 log("[AI API ERROR] ${error.message}")
             }
             aiBusy = false
+        }
         }
     }
 
@@ -340,7 +344,6 @@ fun NeoForgeApp() {
                                 }
                             }) { Text("Добавить текст в корпус") }
                         }
-                    }
                         HorizontalDivider()
                         Text("Живой лог операций", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         Card(Modifier.fillMaxWidth().height(130.dp)) {
@@ -350,7 +353,7 @@ fun NeoForgeApp() {
                                 }
                             }
                         }
-
+                    }
                     1 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("2. Обучение transformer на CPU", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         Text("Это настоящий forward + backward проход по всем весам с оптимизатором Adam. Один шаг = один фрагмент текста длиной контекст. Модель создаётся заново при старте; обучленные веса живут до выхода из приложения, экспорт сохраняет их в GGUF.", fontSize = 12.sp, color = Color.Gray)
@@ -450,7 +453,6 @@ fun NeoForgeApp() {
                         }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.CheckCircle, null); Spacer(Modifier.width(8.dp)); Text("Проверить градиенты численно")
                         }
-                    }
                         HorizontalDivider()
                         Text("Живой лог операций", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         Card(Modifier.fillMaxWidth().height(130.dp)) {
@@ -460,7 +462,7 @@ fun NeoForgeApp() {
                                 }
                             }
                         }
-
+                    }
                     2 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("3. Инференс обученной модели", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         OutlinedTextField(inferencePrompt, { inferencePrompt = it }, label = { Text("Промпт") }, modifier = Modifier.fillMaxWidth())
