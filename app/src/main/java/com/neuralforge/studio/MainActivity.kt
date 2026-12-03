@@ -19,6 +19,6 @@ class MainActivity : ComponentActivity() {
             onBackground = Color(0xFFE6EDF3),
             onSurface = Color(0xFFE6EDF3)
         )
-        setContent { MaterialTheme(colorScheme = theme) { NeuralForgeScreen() } }
+        setContent { MaterialTheme(colorScheme = theme) { NeoForgeApp() } }
     }
 }
