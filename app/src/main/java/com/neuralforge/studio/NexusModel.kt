@@ -501,6 +501,27 @@ class NexusModel(val config: NexusConfig = NexusConfig()) {
         return tokens
     }
 
+    /**
+     * Deterministic decoding (argmax) used for validation. Unlike sampling it always picks the
+     * most likely token, so the same model and prompt always produce the same answer.
+     */
+    @Synchronized
+    fun greedyGenerate(seed: List<Int>, maxTokens: Int): List<Int> {
+        val tokens = seed.toMutableList()
+        repeat(maxTokens) {
+            if (tokens.size >= config.contextLength) return@repeat
+            val window = tokens.takeLast(config.contextLength).toIntArray()
+            val (_, logits) = forward(window)
+            val last = logits[logits.size - 1]
+            var bestIndex = 0
+            var bestValue = Float.NEGATIVE_INFINITY
+            for (index in last.indices) if (last[index] > bestValue) { bestValue = last[index]; bestIndex = index }
+            if (bestIndex == 2) return@repeat
+            tokens.add(bestIndex)
+        }
+        return tokens
+    }
+
     private class Probe(val name: String, val param: FloatArray, val grads: () -> FloatArray, val index: Int)
 
     /**

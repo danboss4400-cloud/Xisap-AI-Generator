@@ -90,6 +90,7 @@ Q: <вопрос по теме, 5-25 слов> | A: <точный ответ, 1-
 - выведи только строки примеров, ничего больше."""
 
 private const val AI_REQUEST_COUNT = 12
+private const val VALIDATION_COUNT = 8
 
 private fun renderAiInstruction(topic: String, count: Int): String =
     String.format(AI_INSTRUCTION_TEMPLATE, topic.ifBlank { "общие знания" }, count)
@@ -137,6 +138,11 @@ fun NeoForgeApp() {
     var agentRounds by remember { mutableIntStateOf(3) }
     var agentStepsPerRound by remember { mutableIntStateOf(40) }
     var agentCritique by remember { mutableStateOf(true) }
+    var agentAutoStop by remember { mutableStateOf(true) }
+    var agentTargetAccuracy by remember { mutableFloatStateOf(0.6f) }
+    var validationScore by remember { mutableFloatStateOf(0f) }
+    val validationSet = remember { mutableStateListOf<Pair<String, String>>() }
+    val validationHistory = remember { mutableStateListOf<Float>() }
     val clipboard = LocalClipboardManager.current
     val modelRef = remember { mutableStateOf<NexusModel?>(null) }
     val modelFile = remember(context) { File(context.filesDir, "nexus_model.bin") }
@@ -352,6 +358,99 @@ fun NeoForgeApp() {
     val runAgentCycle: () -> Unit = {
         if (aiTopic.isBlank()) {
             aiStage = "Для agent-режима нужна тема"
+        } else if (apiEndpoint.isBlank()) {
+            aiStage = "AI не сможет ни учить, ни проверять без API endpoint"
+        } else {
+            aiBusy = true
+            scope.launch {
+                try {
+                    val model = ensureModel(continued = true)
+                    var previousBest = 0f
+                    var staleRounds = 0
+
+                    if (validationSet.isEmpty()) {
+                        aiStage = "AI готовит проверочный набор"
+                        val validationInstruction = "Ты — экзаменатор. По теме «$aiTopic» составь $VALIDATION_COUNT проверочных вопросов с короткими однозначными ответами. Формат каждой строки строго: Q: <вопрос> | A: <краткий ответ>."
+                        val validationRaw = callAi(validationInstruction, "Тема: $aiTopic") { aiStage = it }
+                        validationSet.addAll(
+                            parseAiSamples(validationRaw).map { pair ->
+                                pair.first.removePrefix("Вопрос: ") to pair.second.removePrefix("Ответ: ")
+                            }
+                        )
+                        log("[AGENT] Проверочный набор: ${validationSet.size} вопросов с эталонными ответами")
+                    }
+
+                    for (round in 1..agentRounds) {
+                        aiStage = "Раунд $round/$agentRounds • AI собирает данные"
+                        val instruction = renderAiInstruction(aiTopic, AI_REQUEST_COUNT)
+                        val content = callAi(instruction, "Тема: $aiTopic. Выполни инструкцию.") { aiStage = "Раунд $round • $it" }
+                        val parsed = parseAiSamples(content)
+                        parsed.forEach { addCorpusSample(it.first, it.second) }
+                        log("[AGENT] Раунд $round: AI дал ${parsed.size} обучающих примеров")
+
+                        aiStage = "Раунд $round/$agentRounds • обучение"
+                        if (rebuildChunks().isEmpty()) { log("[AGENT] Недостаточно текста, раунд пропущен"); break }
+                        trainOnCorpus(model, 1, "Раунд $round/$agentRounds", maxSteps = agentStepsPerRound)
+
+                        aiStage = "Раунд $round/$agentRounds • проверка модели"
+                        val outcome = withContext(Dispatchers.Default) { NexusEvaluator.evaluate(model, validationSet) }
+                        val score = outcome.score
+                        validationHistory.add(score)
+                        validationScore = score
+                        log("[AGENT] Раунд $round • точность на проверочном наборе: ${"%.1f".format(score * 100)}% (ошибок: ${outcome.failures.size})")
+
+                        if (agentCritique && outcome.failures.isNotEmpty()) {
+                            aiStage = "Раунд $round/$agentRounds • AI чинит ошибки"
+                            val report = outcome.failures.take(6).joinToString("\n") { failure ->
+                                "Вопрос: ${failure.question}\nОтвет модели: ${failure.actual.ifBlank { "(пусто)" }}\nПравильный ответ: ${failure.expected}"
+                            }
+                            val fixInstruction = "Ты — репетитор. Ниже ответы маленькой модели, которые неверны или неполны. Составь $AI_REQUEST_COUNT улучшенных обучающих примеров по этим темам: вопрос можно перефразировать, ответ должен быть точным и полным. Формат каждой строки строго: Q: <вопрос> | A: <ответ>."
+                            val fixRaw = callAi(fixInstruction, report) { aiStage = "Раунд $round • $it" }
+                            val fixes = parseAiSamples(fixRaw)
+                            fixes.forEach { fix ->
+                                addCorpusSample("Поправка: ${fix.first.removePrefix("Вопрос: ").take(40)}", fix.second)
+                            }
+                            log("[AGENT] Раунд $round • AI исправил ${fixes.size} тем, корпус ${corpusText.length} символов")
+                        }
+
+                        if (score > previousBest + 0.01f) {
+                            previousBest = score
+                            staleRounds = 0
+                        } else {
+                            staleRounds++
+                        }
+                        if (agentAutoStop && score >= agentTargetAccuracy) {
+                            log("[AGENT] Цель достигнута: ${"%.1f".format(score * 100)}% >= ${"%.0f".format(agentTargetAccuracy * 100)}%. Останавливаюсь.")
+                            break
+                        }
+                        if (agentAutoStop && staleRounds >= 2) {
+                            log("[AGENT] Улучшения нет 2 раунда подряд. Останавливаюсь.")
+                            break
+                        }
+                    }
+                    aiStage = "Agent-цикл завершён. Точность на проверке: ${"%.1f".format(validationScore * 100)}%"
+                } catch (error: Exception) {
+                    aiStage = "Ошибка agent-цикла: ${error.message}"
+                    log("[AGENT ERROR] ${error.message}")
+                } finally {
+                    aiBusy = false
+                }
+            }
+        }
+    }
+
+    fun parsedPrompt(): String {
+        val first = corpus.firstOrNull()?.preview?.take(60)
+        return first?.let { it } ?: aiTopic.ifBlank { "Привет" }
+    }
+
+    /**
+     * Agentic loop: AI генерирует данные → обучение → модель генерирует ответ →
+     * AI проверяет и поправляет → исправления идут в корпус → повтор.
+     */
+    val runAgentCycle: () -> Unit = {
+        if (aiTopic.isBlank()) {
+            aiStage = "Для agent-режима нужна тема"
         } else if (corpusText.isBlank() && apiEndpoint.isBlank()) {
             aiStage = "Добавь файлы или укажи API endpoint"
         } else {
@@ -400,7 +499,7 @@ fun NeoForgeApp() {
         TopAppBar(title = {
             Column {
                 Text("NEOFORGE • ${modelName}", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = MaterialTheme.colorScheme.primary)
-                Text("${spec.label} • ${formatCount(config().parameterCount)} параметров • шагов обучено: ${modelRef.value?.trainedSteps ?: 0}", fontSize = 11.sp, color = Color(0xFF8B949E))
+                Text("${spec.label} • ${formatCount(config().parameterCount)} параметров • шагов: ${modelRef.value?.trainedSteps ?: 0} • проверка: ${"%.0f".format(validationScore * 100)}%", fontSize = 11.sp, color = Color(0xFF8B949E))
             }
         }, colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface))
     }, bottomBar = {
@@ -506,8 +605,8 @@ fun NeoForgeApp() {
                         Text("Статус: $aiStage", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         if (aiLastResult.isNotBlank()) Text(aiLastResult, fontSize = 12.sp, color = Color(0xFF00E676))
                         HorizontalDivider()
-                        Text("2. Agent-цикл: собрал → обучил → поправил → снова", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        Text("AI собирает данные по теме, модель обучается, генерирует ответ, AI находит ошибки и присылает исправления, корпус растёт, цикл повторяется.", fontSize = 12.sp, color = Color.Gray)
+                        Text("2. Agent-цикл: AI учит → проверяет → чинит → повторяет", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("Раунд за раундом: AI собирает данные по теме → модель обучается на всём корпусе → модель отвечает на проверочный набор → AI-рецензент видит конкретные неверные ответы и присылает исправленные примеры → корпус растёт → следующий раунд. Цикл сам останавливается, когда достигнута целевая точность или улучшения нет.", fontSize = 12.sp, color = Color.Gray)
                         Text("Раундов: $agentRounds")
                         Slider(agentRounds.toFloat(), { agentRounds = it.toInt().coerceIn(1, 20) }, valueRange = 1f..20f, steps = 19)
                         Text("Шагов обучения за раунд: $agentStepsPerRound (ограничение прохода)")
@@ -515,9 +614,26 @@ fun NeoForgeApp() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text("AI-поправки после каждого раунда", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                Text("Рецензент проверяет ответ модели и шлёт исправленные примеры", fontSize = 11.sp, color = Color.Gray)
+                                Text("Рецензент получает реальные ошибки модели и пишет исправленные обучающие примеры", fontSize = 11.sp, color = Color.Gray)
                             }
                             Switch(agentCritique, { agentCritique = it })
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Автостоп", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("Остановить цикл при достижении цели или отсутствии улучшений", fontSize = 11.sp, color = Color.Gray)
+                            }
+                            Switch(agentAutoStop, { agentAutoStop = it })
+                        }
+                        Text("Целевая точность на проверке: ${"%.0f".format(agentTargetAccuracy * 100)}%")
+                        Slider(agentTargetAccuracy, { agentTargetAccuracy = it }, valueRange = 0.1f..0.95f)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            StatCard("Точность сейчас", "${"%.1f".format(validationScore * 100)}%", Modifier.weight(1f))
+                            StatCard("Вопросов в проверке", validationSet.size.toString(), Modifier.weight(1f))
+                            StatCard("Замеров", validationHistory.size.toString(), Modifier.weight(1f))
+                        }
+                        if (validationHistory.isNotEmpty()) {
+                            Text("История проверок: ${validationHistory.joinToString(" → ") { "${"%.0f".format(it * 100)}%" }}", fontSize = 11.sp, color = Color(0xFF00E676))
                         }
                         Button(onClick = { runAgentCycle() }, enabled = !aiBusy && !progress.running, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.Loop, null); Spacer(Modifier.width(8.dp)); Text("Запустить agent-цикл")
