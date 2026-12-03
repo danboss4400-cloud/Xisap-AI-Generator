@@ -115,7 +115,7 @@ private fun gauss(): Float =
 
 private const val RMS_EPS = 1e-5f
 
-private class LayerCache(val config: NexusConfig) {
+class LayerCache(val config: NexusConfig) {
     lateinit var residualIn: Array<FloatArray>
     lateinit var normedA: Array<FloatArray>
     lateinit var q: Array<FloatArray>
@@ -130,7 +130,7 @@ private class LayerCache(val config: NexusConfig) {
     lateinit var scores: Array<Array<FloatArray>>
 }
 
-private class ForwardCache {
+class ForwardCache {
     var length = 0
     lateinit var finalNormed: Array<FloatArray>
     val layers = ArrayList<LayerCache>()
