@@ -22,7 +22,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -43,9 +42,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlin.math.ln
 
 private data class CorpusFile(val name: String, val characters: Int, val preview: String)
+
 private data class TrainingProgress(
     val running: Boolean = false,
     val step: Int = 0,
@@ -57,9 +59,22 @@ private data class TrainingProgress(
     val tokensPerSecond: Float = 0f,
     val elapsedSeconds: Float = 0f,
     val remainingSeconds: Float = 0f,
-    val message: String = "Готов к запуску"
+    val stage: String = "Готов к запуску"
 )
+
 private data class ModelSpec(val label: String, val detail: String, val dim: Int, val layers: Int, val heads: Int, val ffn: Int)
+
+private data class ArchParam(
+    val name: String,
+    val value: String,
+    val explanation: String
+)
+
+private val MODEL_PRESETS = listOf(
+    ModelSpec("Tiny 0.8M", "dim 128, 4 слоя. Реальное обучение на CPU телефона.", 128, 4, 4, 256),
+    ModelSpec("Small 2.4M", "dim 160, 5 слоёв. Медленнее, качество выше.", 160, 5, 5, 320),
+    ModelSpec("Medium 5.4M", "dim 192, 6 слоёв. Тяжело для CPU, запускай на длинные сессии.", 192, 6, 6, 384)
+)
 
 /** Full instruction template sent to the AI API so it produces clean training pairs. */
 private const val AI_INSTRUCTION_TEMPLATE = """Ты — генератор обучающих данных. По теме «%s» создай ровно %d независимых обучающих примеров для маленькой языковой модели.
@@ -79,23 +94,18 @@ private const val AI_REQUEST_COUNT = 12
 private fun renderAiInstruction(topic: String, count: Int): String =
     String.format(AI_INSTRUCTION_TEMPLATE, topic.ifBlank { "общие знания" }, count)
 
-private val MODEL_PRESETS = listOf(
-    ModelSpec("Tiny 0.8M", "dim 128, 4 слоя — обучение на телефоне реальное", 128, 4, 4, 256),
-    ModelSpec("Small 2.4M", "dim 160, 5 слоёв — медленнее, но качественнее", 160, 5, 5, 320),
-    ModelSpec("Medium 5.4M", "dim 192, 6 слоёв — тяжело для CPU, используй осторожно", 192, 6, 6, 384)
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NeoForgeApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val client = remember {
-        OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build()
+        OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(40, TimeUnit.SECONDS).build()
     }
 
     var tab by remember { mutableIntStateOf(0) }
     var spec by remember { mutableStateOf(MODEL_PRESETS.first()) }
+    var modelName by remember { mutableStateOf("NeoForge-Model") }
     var epochs by remember { mutableIntStateOf(3) }
     var learningRate by remember { mutableFloatStateOf(0.001f) }
     var internetOnline by remember { mutableStateOf<Boolean?>(null) }
@@ -107,12 +117,13 @@ fun NeoForgeApp() {
     val logs = remember { mutableStateListOf("[SYSTEM] NeoForge инициализирован.") }
     val lossHistory = remember { mutableStateListOf<Float>() }
     var progress by remember { mutableStateOf(TrainingProgress()) }
-    var trainingNonce by remember { mutableIntStateOf(0) }
+    var stopRequested by remember { mutableStateOf(false) }
     var generation by remember { mutableStateOf("") }
     var inferencePrompt by remember { mutableStateOf("Привет") }
     var temperature by remember { mutableFloatStateOf(0.7f) }
     var exportStatus by remember { mutableStateOf("Экспорт ещё не выполнялся") }
-    var importInfo by remember { mutableStateOf("Импорт .gguf — байт-в-байт копирование в Downloads") }
+    var importInfo by remember { mutableStateOf("Импорт .gguf копирует файл в Downloads байт-в-байт") }
+    var savedModelInfo by remember { mutableStateOf("Сохранённой модели нет") }
 
     var apiEndpoint by remember { mutableStateOf("https://anyrouter.dev/v1/chat/completions") }
     var apiKey by remember { mutableStateOf("") }
@@ -122,68 +133,20 @@ fun NeoForgeApp() {
     var aiStage by remember { mutableStateOf("AI-генератор датасета готов") }
     var aiLastResult by remember { mutableStateOf("") }
     var aiSamplesTotal by remember { mutableIntStateOf(0) }
-    val clipboard = LocalClipboardManager.current
 
+    var agentRounds by remember { mutableIntStateOf(3) }
+    var agentStepsPerRound by remember { mutableIntStateOf(40) }
+    var agentCritique by remember { mutableStateOf(true) }
+    val clipboard = LocalClipboardManager.current
     val modelRef = remember { mutableStateOf<NexusModel?>(null) }
+    val modelFile = remember(context) { File(context.filesDir, "nexus_model.bin") }
+
+    fun config(): NexusConfig =
+        NexusConfig(vocabSize = 259, dim = spec.dim, layers = spec.layers, heads = spec.heads, ffnDim = spec.ffn, contextLength = (spec.dim * 1.5).toInt().coerceAtMost(256))
 
     fun log(message: String) {
         logs.add(0, message)
         if (logs.size > 150) logs.removeAt(logs.lastIndex)
-    }
-
-    fun addCorpusSample(title: String, body: String) {
-        val sample = "$title\n$body"
-        corpus.add(CorpusFile(title.take(48), sample.length, sample.take(120)))
-        corpusText += (if (corpusText.isEmpty()) "" else "\n") + sample
-        aiSamplesTotal++
-    }
-
-    val runAiGenerator: () -> Unit = {
-        if (aiTopic.isBlank()) {
-            aiStage = "Введи тему — без неё AI не поймёт, что генерировать"
-        } else if (apiEndpoint.isBlank()) {
-            aiStage = "Укажи API endpoint (OpenAI-совместимый)"
-        } else {
-        aiBusy = true
-        aiStage = "Отправляю инструкцию в ${apiModel}…"
-        aiLastResult = ""
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val instruction = renderAiInstruction(aiTopic, AI_REQUEST_COUNT)
-                    val payload = JSONObject().apply {
-                        put("model", apiModel)
-                        put("messages", JSONArray().apply {
-                            put(JSONObject().put("role", "system").put("content", instruction))
-                            put(JSONObject().put("role", "user").put("content", "Тема: $aiTopic. Выполни инструкцию."))
-                        })
-                    }
-                    val builder = Request.Builder().url(apiEndpoint).post(payload.toString().toRequestBody("application/json".toMediaType()))
-                    if (apiKey.isNotBlank()) builder.header("Authorization", "Bearer $apiKey")
-                    val response = client.newCall(builder.build()).execute()
-                    val bodyText = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) error("HTTP ${response.code}: ${bodyText.take(200)}")
-                    JSONObject(bodyText).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-                }
-            }
-            result.onSuccess { content ->
-                val parsed = parseAiSamples(content)
-                if (parsed.isEmpty()) {
-                    aiStage = "AI ответил, но примеры не разобраны — проверь формат ответа"
-                    log("[AI API] Ответ без примеров: ${content.take(200)}")
-                } else {
-                    parsed.forEach { addCorpusSample(it.first, it.second) }
-                    aiLastResult = "Добавлено примеров: ${parsed.size} • всего сгенерировано AI: $aiSamplesTotal"
-                    aiStage = "Готово: ${parsed.size} примеров добавлено в корпус"
-                    log("[AI API] Тема '$aiTopic': получено ${parsed.size} примеров, корпус ${corpusText.length} символов")
-                }
-            }.onFailure { error ->
-                aiStage = "Ошибка AI API: ${error.message}"
-                log("[AI API ERROR] ${error.message}")
-            }
-            aiBusy = false
-        }
-        }
     }
 
     LaunchedEffect(networkAction) {
@@ -194,7 +157,18 @@ fun NeoForgeApp() {
             } catch (_: Exception) { false }
         }
         internetOnline = online
-        statusNote = if (online) "Интернет доступен (для необязательной догрузки)" else "Офлайн-режим: работаем с локальными файлами"
+        statusNote = if (online) "Интернет доступен" else "Офлайн-режим: работаем с локальными файлами"
+    }
+
+    LaunchedEffect(Unit) {
+        savedModelInfo = when {
+            !modelFile.exists() -> "Сохранённой модели нет"
+            else -> {
+                val loaded = withContext(Dispatchers.IO) { NexusModelStore.load(modelFile, config()) }
+                if (loaded == null) "Сохранённая модель не подходит под текущую архитектуру"
+                else "Сохранена: ${loaded.trainedSteps} шагов • ${spec.label}"
+            }
+        }
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -211,40 +185,231 @@ fun NeoForgeApp() {
                 addedFiles++
             }
         }
-        log("[CORPUS] Добавлено файлов: $addedFiles, символов: $addedChars. Всего в корпусе: ${corpusText.length}")
+        log("[CORPUS] Добавлено файлов: $addedFiles, символов: $addedChars. Всего: ${corpusText.length}")
     }
 
     val ggufPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) { importInfo = "Файл не выбран"; return@rememberLauncherForActivityResult }
         scope.launch {
-                val outcome = withContext(Dispatchers.IO) {
-                    val summary = GgufFileIo.inspect(context, uri).getOrElse { return@withContext Result.failure<Pair<GgufSummary, String>>(it) }
-                    GgufFileIo.importToDownloads(context, uri, summary).map { summary to it }
-                }
-                outcome.onSuccess { (summary, path) ->
-                    importInfo = "Скопировано в $path\narch=${summary.architecture}, GGUF v${summary.version}, тензоров: ${summary.tensorCount}, KV: ${summary.metadataCount}, ${summary.sizeBytes / (1024 * 1024)} МБ"
-                    log("[GGUF IMPORT] $importInfo")
+            val outcome = withContext(Dispatchers.IO) {
+                val summary = GgufFileIo.inspect(context, uri).getOrElse { return@withContext Result.failure<Pair<GgufSummary, String>>(it) }
+                GgufFileIo.importToDownloads(context, uri, summary).map { summary to it }
+            }
+            outcome.onSuccess { (summary, path) ->
+                importInfo = "Скопировано в $path\narch=${summary.architecture}, GGUF v${summary.version}, тензоров: ${summary.tensorCount}, KV: ${summary.metadataCount}"
+                log("[GGUF IMPORT] $importInfo")
+            }.onFailure { error ->
+                importInfo = "Ошибка импорта: ${error.message}"
+                log("[GGUF IMPORT ERROR] ${error.message}")
+            }
+        }
+    }
+
+    fun addCorpusSample(title: String, body: String) {
+        val sample = "$title\n$body"
+        corpus.add(CorpusFile(title.take(48), sample.length, sample.take(120)))
+        corpusText += (if (corpusText.isEmpty()) "" else "\n") + sample
+        aiSamplesTotal++
+    }
+
+    /** Calls an OpenAI-compatible chat endpoint and returns the assistant message content. */
+    suspend fun callAi(systemInstruction: String, userMessage: String, stageUpdate: (String) -> Unit): String =
+        withContext(Dispatchers.IO) {
+            stageUpdate("Отправляю запрос в ${apiModel}…")
+            val payload = JSONObject().apply {
+                put("model", apiModel)
+                put("messages", JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", systemInstruction))
+                    put(JSONObject().put("role", "user").put("content", userMessage))
+                })
+            }
+            val builder = Request.Builder().url(apiEndpoint).post(payload.toString().toRequestBody("application/json".toMediaType()))
+            if (apiKey.isNotBlank()) builder.header("Authorization", "Bearer $apiKey")
+            val response = client.newCall(builder.build()).execute()
+            val bodyText = response.body?.string().orEmpty()
+            if (!response.isSuccessful) error("HTTP ${response.code}: ${bodyText.take(200)}")
+            JSONObject(bodyText).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+        }
+
+    val runAiGenerator: () -> Unit = {
+        if (aiTopic.isBlank()) {
+            aiStage = "Введи тему — без неё AI не поймёт, что генерировать"
+        } else if (apiEndpoint.isBlank()) {
+            aiStage = "Укажи API endpoint (OpenAI-совместимый)"
+        } else {
+            aiBusy = true
+            aiStage = "Запускаю генератор"
+            scope.launch {
+                runCatching {
+                    val instruction = renderAiInstruction(aiTopic, AI_REQUEST_COUNT)
+                    val content = callAi(instruction, "Тема: $aiTopic. Выполни инструкцию.") { aiStage = it }
+                    val parsed = parseAiSamples(content)
+                    if (parsed.isEmpty()) {
+                        aiStage = "AI ответил, но примеры не разобраны"
+                        log("[AI API] Ответ без примеров: ${content.take(200)}")
+                    } else {
+                        parsed.forEach { addCorpusSample(it.first, it.second) }
+                        aiLastResult = "Добавлено примеров: ${parsed.size} • всего сгенерировано AI: $aiSamplesTotal"
+                        aiStage = "Готово: ${parsed.size} примеров в корпусе"
+                        log("[AI API] Тема '$aiTopic': +${parsed.size} примеров, корпус ${corpusText.length} символов")
+                    }
                 }.onFailure { error ->
-                    importInfo = "Ошибка импорта: ${error.message}"
-                    log("[GGUF IMPORT ERROR] ${error.message}")
+                    aiStage = "Ошибка AI API: ${error.message}"
+                    log("[AI API ERROR] ${error.message}")
+                }
+                aiBusy = false
+            }
+        }
+    }
+
+    /** Loads the saved model, or creates a fresh one when nothing usable exists. */
+    fun ensureModel(continued: Boolean): NexusModel {
+        val existing = modelRef.value
+        if (existing != null && continued) return existing
+        if (continued) {
+            val loaded = NexusModelStore.load(modelFile, config())
+            if (loaded != null) {
+                modelRef.value = loaded
+                savedModelInfo = "Загружена модель: ${loaded.trainedSteps} шагов"
+                log("[MODEL] Загружена сохранённая модель (${loaded.trainedSteps} шагов), дообучаем")
+                return loaded
+            }
+            log("[MODEL] Сохранённой модели нет или другой архитектуры — начинаем с нуля")
+        }
+        val fresh = NexusModel(config())
+        modelRef.value = fresh
+        return fresh
+    }
+
+    fun saveModel() {
+        val model = modelRef.value
+        if (model == null) { savedModelInfo = "Нечего сохранять — сначала обучи"; return }
+        val saved = runCatching { NexusModelStore.save(model, modelFile) }
+        savedModelInfo = saved.fold(
+            onSuccess = { "Сохранено: ${model.trainedSteps} шагов • ${spec.label} • ${modelName}" },
+            onFailure = { "Ошибка сохранения: ${it.message}" }
+        )
+        log("[MODEL] $savedModelInfo")
+    }
+
+    fun rebuildChunks() = buildChunks(corpusText, config().contextLength)
+
+    suspend fun trainOnCorpus(model: NexusModel, epochsCount: Int, label: String, maxSteps: Int = Int.MAX_VALUE) {
+        val chunks = rebuildChunks()
+        if (chunks.isEmpty()) { log("[TRAIN] Недостаточно текста для окна ${config().contextLength}"); return }
+        val target = chunks.size * epochsCount
+        val started = System.currentTimeMillis()
+        var done = 0
+        var loss = 0f
+        var best = Float.MAX_VALUE
+        stopRequested = false
+        progress = TrainingProgress(running = true, targetSteps = target, epochs = epochsCount, stage = label)
+        withContext(Dispatchers.Default) {
+            for (epoch in 1..epochsCount) {
+                for (chunk in chunks) {
+                    if (stopRequested || done >= maxSteps) break
+                    loss = model.adamStep(chunk, learningRate)
+                    done++
+                    if (loss < best) best = loss
+                    if (done % 2 == 0 || done == 1) {
+                        val elapsed = (System.currentTimeMillis() - started) / 1000f
+                        val perStep = elapsed / done
+                        withContext(Dispatchers.Main) {
+                            lossHistory.add(loss)
+                            if (lossHistory.size > 90) lossHistory.removeAt(0)
+                            progress = TrainingProgress(
+                                running = true, step = done, targetSteps = target, epoch = epoch,
+                                loss = loss, bestLoss = best, tokensPerSecond = config().contextLength / perStep,
+                                elapsedSeconds = elapsed, remainingSeconds = perStep * (target - done),
+                                stage = label
+                            )
+                        }
+                    }
+                    if (done % 25 == 0) log("[TRAIN] шаг $done/$target эпоха $epoch loss ${"%.4f".format(loss)}")
+                }
+                if (stopRequested) break
+            }
+        }
+        val stopped = stopRequested
+        progress = progress.copy(running = false, stage = if (stopped) "Остановлено на шаге $done" else "Готово: loss ${"%.4f".format(loss)}")
+        log("[TRAIN] ${if (stopped) "Остановлено" else "Завершено"}: шагов $done, loss ${"%.4f".format(loss)}, лучшее ${"%.4f".format(best)}")
+        if (!stopped) {
+            NexusModelStore.save(model, modelFile)
+            savedModelInfo = "Автосохранено: ${model.trainedSteps} шагов суммарно"
+            log("[MODEL] Веса автосохранены для дообучения")
+        }
+    }
+
+    fun parsedPrompt(): String {
+        val first = corpus.firstOrNull()?.preview?.take(60)
+        return first?.let { it } ?: aiTopic.ifBlank { "Привет" }
+    }
+
+    /**
+     * Agentic loop: AI генерирует данные → обучение → модель генерирует ответ →
+     * AI проверяет и поправляет → исправления идут в корпус → повтор.
+     */
+    val runAgentCycle: () -> Unit = {
+        if (aiTopic.isBlank()) {
+            aiStage = "Для agent-режима нужна тема"
+        } else if (corpusText.isBlank() && apiEndpoint.isBlank()) {
+            aiStage = "Добавь файлы или укажи API endpoint"
+        } else {
+            aiBusy = true
+            scope.launch {
+                try {
+                    val model = ensureModel(continued = true)
+                    for (round in 1..agentRounds) {
+                        if (aiTopic.isNotBlank()) {
+                            aiStage = "Раунд $round/$agentRounds • AI собирает данные"
+                            val instruction = renderAiInstruction(aiTopic, AI_REQUEST_COUNT)
+                            val content = callAi(instruction, "Тема: $aiTopic. Выполни инструкцию.") { aiStage = "Раунд $round • $it" }
+                            val parsed = parseAiSamples(content)
+                            parsed.forEach { addCorpusSample(it.first, it.second) }
+                            log("[AGENT] Раунд $round: AI дал ${parsed.size} примеров")
+                        }
+                        aiStage = "Раунд $round/$agentRounds • обучение"
+                        val chunkCount = rebuildChunks().size
+                        if (chunkCount == 0) { log("[AGENT] Недостаточно текста, раунд пропущен"); break }
+                        trainOnCorpus(model, 1, "Раунд $round/$agentRounds", maxSteps = agentStepsPerRound)
+
+                        val samplePrompt = parsedPrompt()
+                        val answer = withContext(Dispatchers.Default) {
+                            NexusTokenizer.decode(model.generate(NexusTokenizer.encodeWithBos(samplePrompt, model.config.contextLength).toList(), 70, 0.7f))
+                        }
+                        log("[AGENT] Раунд $round • ответ модели: ${answer.take(140)}")
+
+                        if (agentCritique && apiEndpoint.isNotBlank()) {
+                            aiStage = "Раунд $round/$agentRounds • AI проверяет и поправляет"
+                            val critiqueInstruction = "Ты — рецензент 학습ных данных. Ниже ответ маленькой модели по теме «$aiTopic». Найди фактические ошибки и запиши ${AI_REQUEST_COUNT} исправленных обучающих примеров. Формат каждой строки строго: Q: <вопрос> | A: <верный ответ>."
+                            val critique = callAi(critiqueInstruction, "Ответ модели: $answer\nТема: $aiTopic") { aiStage = "Раунд $round • $it" }
+                            val fixed = parseAiSamples(critique)
+                            fixed.forEach { addCorpusSample("Поправка: ${it.first.removePrefix("Вопрос: ").take(40)}", it.second) }
+                            log("[AGENT] Раунд $round • AI внёс ${fixed.size} поправок, корпус ${corpusText.length} символов")
+                        }
+                    }
+                    aiStage = "Agent-цикл завершён (раундов: $agentRounds)"
+                } finally {
+                    aiBusy = false
                 }
             }
+        }
     }
 
     Scaffold(topBar = {
         TopAppBar(title = {
             Column {
-                Text("NEOFORGE • настоящий transformer", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = MaterialTheme.colorScheme.primary)
-                Text("${spec.label} • ${formatCount(NexusConfig(vocabSize = 259, dim = spec.dim, layers = spec.layers, heads = spec.heads, ffnDim = spec.ffn).parameterCount)} параметров", fontSize = 11.sp, color = Color(0xFF8B949E))
+                Text("NEOFORGE • ${modelName}", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = MaterialTheme.colorScheme.primary)
+                Text("${spec.label} • ${formatCount(config().parameterCount)} параметров • шагов обучено: ${modelRef.value?.trainedSteps ?: 0}", fontSize = 11.sp, color = Color(0xFF8B949E))
             }
         }, colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface))
     }, bottomBar = {
         NavigationBar {
             listOf(
-                Icons.Default.Folder to "Корпус",
+                Icons.Default.Architecture to "Архитектура",
+                Icons.Default.Folder to "Данные",
                 Icons.Default.ModelTraining to "Обучение",
-                Icons.Default.Chat to "Инференс",
-                Icons.Default.SaveAlt to "GGUF",
+                Icons.Default.SaveAlt to "Модель",
                 Icons.Default.Memory to "Железо"
             ).forEachIndexed { index, (icon, label) ->
                 NavigationBarItem(selected = tab == index, onClick = { tab = index }, icon = { Icon(icon, null) }, label = { Text(label, fontSize = 10.sp) })
@@ -257,6 +422,7 @@ fun NeoForgeApp() {
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = androidx.compose.foundation.BorderStroke(1.dp, when {
                     progress.running -> Color(0xFF00E676)
+                    aiBusy -> Color(0xFF7C4DFF)
                     internetOnline == false -> Color(0xFFFFAB40)
                     internetOnline == true -> Color(0xFF00E5FF)
                     else -> Color.Gray
@@ -274,47 +440,90 @@ fun NeoForgeApp() {
                         Text(
                             when {
                                 progress.running -> "Идёт обучение"
-                                aiBusy -> "AI создаёт датасет"
+                                aiBusy -> "AI работает"
                                 else -> "Ожидание"
                             },
                             fontWeight = FontWeight.Bold, fontSize = 13.sp
                         )
-                        Text(if (aiBusy) aiStage else statusNote, fontSize = 11.sp, color = Color.Gray, maxLines = 2)
+                        Text(if (aiBusy) aiStage else if (progress.running) progress.stage else statusNote, fontSize = 11.sp, color = Color.Gray, maxLines = 2)
                     }
-                    TextButton(onClick = { networkAction++ }) { Text("Проверить сеть") }
+                    TextButton(onClick = { networkAction++ }) { Text("Сеть") }
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
                     0 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("1. AI-генератор датасета (по API)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        Text("Впиши тему: приложение отправит полную инструкцию в любой OpenAI-совместимый endpoint (AnyRouter, OpenRouter, DeepSeek, локальный Ollama) и разложит ответ в обучающие пары. Ключ необязателен — если пустой, заголовок Authorization не отправляется.", fontSize = 12.sp, color = Color.Gray)
+                        Text("Архитектура модели", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("Это настоящий decoder-only трансформер. Каждый параметр конфигурации меняет ёмкость модели и скорость обучения. Маленькая модель учится быстро, но знает мало; большая — медленнее и тяжелее для CPU.", fontSize = 12.sp, color = Color.Gray)
+                        MODEL_PRESETS.forEach { preset ->
+                            Card(onClick = { spec = preset; savedModelInfo = recomputeSavedInfo(context, modelFile, config()); modelRef.value = null }, modifier = Modifier.fillMaxWidth().border(1.dp, if (spec.label == preset.label) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(10.dp))) {
+                                Column(Modifier.padding(10.dp)) {
+                                    Text(preset.label, fontWeight = FontWeight.Bold)
+                                    Text(preset.detail, fontSize = 11.sp, color = Color.Gray)
+                                }
+                            }
+                        }
+                        OutlinedTextField(modelName, { modelName = it }, label = { Text("Имя модели (уйдёт в GGUF и в приложение)") }, supportingText = { Text("Например: RimMaster-0.8M или Quantum-Assistant") }, modifier = Modifier.fillMaxWidth())
+                        Text("Что означает каждый параметр:", fontWeight = FontWeight.Bold)
+                        val active = config()
+                        val params = listOf(
+                            ArchParam("Словарь", "${active.vocabSize} токенов", "Байтовый словарь llama.cpp: <unk>, <s>, </s> и 256 байтовых токенов. Любой текст представляется без потерь."),
+                            ArchParam("Размерность (dim)", "${active.dim}", "Ширина вектора токена. Больше = richer representations, но память и время растут квадратично."),
+                            ArchParam("Слои", "${active.layers}", "Число блоков attention+FFN. Глубина = способность удерживать зависимости."),
+                            ArchParam("Головы внимания", "${active.heads} × ${active.headDim}", "Параллельные проекции внимания. Больше голов = разные типы связей в тексте."),
+                            ArchParam("FFN", "${active.ffnDim}", "Внутренняя ширина SwiGLU. Увеличивает ёмкость на слой примерно линейно."),
+                            ArchParam("Контекст", "${active.contextLength}", "Максимальная длина фрагмента в токенах. Больше контекст = длиннее память, но O(n²) по времени."),
+                            ArchParam("Параметры всего", formatCount(active.parameterCount), "Ориентировочно 4 байта на параметр в F32, ×4 при обучении (веса+градиенты+Adam).")
+                        )
+                        params.forEach { param ->
+                            Card(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(10.dp)) {
+                                    Text("${param.name}: ${param.value}", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Text(param.explanation, fontSize = 11.sp, color = Color.Gray)
+                                }
+                            }
+                        }
+                    }
+
+                    1 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("1. AI-генератор датасета", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("Впиши тему: приложение отправит полную инструкцию в любой OpenAI-совместимый endpoint и разложит ответ в обучающие пары.", fontSize = 12.sp, color = Color.Gray)
                         OutlinedTextField(apiEndpoint, { apiEndpoint = it }, label = { Text("API endpoint") }, modifier = Modifier.fillMaxWidth())
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(apiKey, { apiKey = it }, label = { Text("API key (опц.)") }, modifier = Modifier.weight(1f))
                             OutlinedTextField(apiModel, { apiModel = it }, label = { Text("Модель") }, modifier = Modifier.weight(0.8f))
                         }
-                        OutlinedTextField(aiTopic, { aiTopic = it }, label = { Text("Тема для обучения") }, supportingText = { Text("Например: история Древнего Рима, основы Python, финансы для начинающих") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(aiTopic, { aiTopic = it }, label = { Text("Тема") }, modifier = Modifier.fillMaxWidth())
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             Button(onClick = { runAiGenerator() }, enabled = !aiBusy, modifier = Modifier.weight(1f)) {
-                                Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(8.dp)); Text(if (aiBusy) "Генерирую…" else "Сгенерировать датасет")
+                                Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(8.dp)); Text(if (aiBusy) "…" else "Сгенерировать")
                             }
                             OutlinedButton(onClick = {
                                 clipboard.setText(AnnotatedString(renderAiInstruction(aiTopic.ifBlank { "общие знания" }, AI_REQUEST_COUNT)))
-                                aiStage = "Инструкция скопирована в буфер обмена"
-                            }) { Text("Копировать инструкцию") }
+                                aiStage = "Инструкция скопирована"
+                            }) { Text("Инструкция") }
                         }
                         Text("Статус: $aiStage", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         if (aiLastResult.isNotBlank()) Text(aiLastResult, fontSize = 12.sp, color = Color(0xFF00E676))
-                        Card(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Полная инструкция, которая уходит в AI ($AI_REQUEST_COUNT примеров):", fontSize = 11.sp, color = Color.Gray)
-                                Text(renderAiInstruction(aiTopic.ifBlank { "общие знания" }, AI_REQUEST_COUNT), fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = Color(0xFF8B949E))
+                        HorizontalDivider()
+                        Text("2. Agent-цикл: собрал → обучил → поправил → снова", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("AI собирает данные по теме, модель обучается, генерирует ответ, AI находит ошибки и присылает исправления, корпус растёт, цикл повторяется.", fontSize = 12.sp, color = Color.Gray)
+                        Text("Раундов: $agentRounds")
+                        Slider(agentRounds.toFloat(), { agentRounds = it.toInt().coerceIn(1, 20) }, valueRange = 1f..20f, steps = 19)
+                        Text("Шагов обучения за раунд: $agentStepsPerRound (ограничение прохода)")
+                        Slider(agentStepsPerRound.toFloat(), { agentStepsPerRound = it.toInt().coerceIn(10, 400) }, valueRange = 10f..400f, steps = 39)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("AI-поправки после каждого раунда", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("Рецензент проверяет ответ модели и шлёт исправленные примеры", fontSize = 11.sp, color = Color.Gray)
                             }
+                            Switch(agentCritique, { agentCritique = it })
+                        }
+                        Button(onClick = { runAgentCycle() }, enabled = !aiBusy && !progress.running, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Default.Loop, null); Spacer(Modifier.width(8.dp)); Text("Запустить agent-цикл")
                         }
                         HorizontalDivider()
-                        Text("2. Локальный корпус (офлайн)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        Text("Выбери .txt / .md / .json файлы. Весь текст остаётся на телефоне: копируется в память приложения и используется только для обучения. Лимит — 6 000 000 символов, чтобы не поймать OOM.", fontSize = 12.sp, color = Color.Gray)
+                        Text("3. Локальный корпус (офлайн)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         Button(onClick = { filePicker.launch(arrayOf("text/plain", "text/markdown", "application/json", "text/*")) }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.NoteAdd, null); Spacer(Modifier.width(8.dp)); Text("Прикрепить текстовые файлы")
                         }
@@ -322,111 +531,50 @@ fun NeoForgeApp() {
                             StatCard("Файлов", corpus.size.toString(), Modifier.weight(1f))
                             StatCard("Символов", formatCount(corpusText.length.toLong()), Modifier.weight(1f))
                             StatCard("От AI", aiSamplesTotal.toString(), Modifier.weight(1f))
-                            StatCard("Токенов ~", formatCount((corpusText.length * 1.05).toLong()), Modifier.weight(1f))
                         }
                         corpus.forEach { file ->
                             Card(Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(10.dp)) {
                                     Text(file.name, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                     Text("${formatCount(file.characters.toLong())} символов", fontSize = 11.sp, color = Color(0xFF00E676))
-                                    Text(file.preview, fontSize = 10.sp, color = Color.Gray, maxLines = 2)
-                                }
-                            }
-                        }
-                        if (corpus.isEmpty()) {
-                            Text("Файлы не выбраны. Можно вставить текст вручную:", fontSize = 12.sp, color = Color.Gray)
-                            var manual by remember { mutableStateOf("") }
-                            OutlinedTextField(manual, { manual = it }, label = { Text("Текст для обучения") }, modifier = Modifier.fillMaxWidth())
-                            Button(onClick = {
-                                if (manual.isNotBlank()) {
-                                    corpus.add(CorpusFile("ручной_ввод.txt", manual.length, manual.take(120)))
-                                    corpusText += (if (corpusText.isEmpty()) "" else "\n") + manual
-                                    manual = ""
-                                }
-                            }) { Text("Добавить текст в корпус") }
-                        }
-                        HorizontalDivider()
-                        Text("Живой лог операций", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        Card(Modifier.fillMaxWidth().height(130.dp)) {
-                            Box(Modifier.fillMaxSize().background(Color(0xFF090C10), RoundedCornerShape(8.dp)).padding(8.dp)) {
-                                LazyColumn {
-                                    items(logs) { Text(it, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = Color(0xFF8B949E)) }
                                 }
                             }
                         }
                     }
-                    1 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("2. Обучение transformer на CPU", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        Text("Это настоящий forward + backward проход по всем весам с оптимизатором Adam. Один шаг = один фрагмент текста длиной контекст. Модель создаётся заново при старте; обучленные веса живут до выхода из приложения, экспорт сохраняет их в GGUF.", fontSize = 12.sp, color = Color.Gray)
-                        MODEL_PRESETS.forEach { preset ->
-                            Card(onClick = { spec = preset }, modifier = Modifier.fillMaxWidth().border(1.dp, if (spec.label == preset.label) MaterialTheme.colorScheme.primary else Color.Transparent, RoundedCornerShape(10.dp))) {
-                                Column(Modifier.padding(10.dp)) {
-                                    Text(preset.label, fontWeight = FontWeight.Bold)
-                                    Text(preset.detail, fontSize = 11.sp, color = Color.Gray)
-                                }
-                            }
-                        }
-                        Text("Эпохи: $epochs")
+
+                    2 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Обучение модели", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text("Настоящий forward + backward по всем весам с Adam. Один шаг = один фрагмент текста длиной контекст.", fontSize = 12.sp, color = Color.Gray)
+                        Text("Прогонов (эпох): $epochs")
                         Slider(epochs.toFloat(), { epochs = it.toInt().coerceIn(1, 20) }, valueRange = 1f..20f, steps = 19)
                         Text("Learning rate: ${"%.5f".format(learningRate)}")
                         Slider(learningRate, { learningRate = it }, valueRange = 0.00005f..0.01f)
+                        Text("Фрагментов в корпусе: ${buildChunks(corpusText, config().contextLength).size}", fontSize = 12.sp)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = {
-                                    if (corpusText.isBlank()) { log("[TRAIN] Корпус пуст — сначала добавь файлы"); return@Button }
-                                    trainingNonce++
+                                    if (corpusText.isBlank()) { log("[TRAIN] Корпус пуст"); return@Button }
+                                    val model = ensureModel(continued = false)
+                                    scope.launch { trainOnCorpus(model, epochs, "Обычное обучение") }
                                 },
-                                enabled = !progress.running, modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = if (progress.running) Color(0xFFFF5252) else MaterialTheme.colorScheme.primary)
-                            ) { Icon(if (progress.running) Icons.Default.Stop else Icons.Default.PlayArrow, null); Text(if (progress.running) "Стоп" else "Старт") }
-                            OutlinedButton(onClick = { lossHistory.clear(); log("[TRAIN] История loss очищена") }) { Text("Сброс") }
+                                enabled = !progress.running && !aiBusy, modifier = Modifier.weight(1f)
+                            ) { Icon(Icons.Default.PlayArrow, null); Text("Старт") }
+                            OutlinedButton(
+                                onClick = {
+                                    if (corpusText.isBlank()) { log("[TRAIN] Корпус пуст"); return@Button }
+                                    val model = ensureModel(continued = true)
+                                    scope.launch { trainOnCorpus(model, epochs, "Дообучение") }
+                                },
+                                enabled = !progress.running && !aiBusy, modifier = Modifier.weight(1f)
+                            ) { Icon(Icons.Default.RestartAlt, null); Text("Дообучить") }
+                            OutlinedButton(onClick = { stopRequested = true }, enabled = progress.running) { Text("Стоп") }
                         }
-                        LaunchedEffect(trainingNonce) {
-                            if (trainingNonce == 0 || corpusText.isBlank()) return@LaunchedEffect
-                            val config = NexusConfig(vocabSize = 259, dim = spec.dim, layers = spec.layers, heads = spec.heads, ffnDim = spec.ffn, contextLength = (spec.dim * 1.5).toInt().coerceAtMost(256))
-                            val model = NexusModel(config)
-                            modelRef.value = model
-                            val chunks = buildChunks(corpusText, config.contextLength)
-                            if (chunks.isEmpty()) { log("[TRAIN] Недостаточно текста для окна ${config.contextLength}"); return@LaunchedEffect }
-                            val target = chunks.size * epochs
-                            progress = progress.copy(running = true, step = 0, targetSteps = target, epochs = epochs, message = "Инициализация весов")
-                            log("[TRAIN] Старт: ${spec.label}, шагов: $target (чанков: ${chunks.size} × эпох: $epochs)")
-                            val started = System.currentTimeMillis()
-                            var done = 0
-                            var loss = 0f
-                            var best = Float.MAX_VALUE
-                            withContext(Dispatchers.Default) {
-                                for (epoch in 1..epochs) {
-                                    for (chunk in chunks) {
-                                        loss = model.adamStep(chunk, learningRate)
-                                        done++
-                                        if (loss < best) best = loss
-                                        if (done % 3 == 0 || done == 1) {
-                                            withContext(Dispatchers.Main) {
-                                                lossHistory.add(loss)
-                                                if (lossHistory.size > 90) lossHistory.removeAt(0)
-                                                val elapsed = (System.currentTimeMillis() - started) / 1000f
-                                                val perStep = elapsed / done
-                                                progress = TrainingProgress(
-                                                    running = true, step = done, targetSteps = target, epoch = epoch,
-                                                    loss = loss, bestLoss = best, tokensPerSecond = config.contextLength / perStep,
-                                                    elapsedSeconds = elapsed, remainingSeconds = perStep * (target - done),
-                                                    message = "Обучение идёт"
-                                                )
-                                            }
-                                        }
-                                        if (done % 25 == 0) log("[TRAIN] шаг $done/$target эпоха $epoch loss ${"%.4f".format(loss)}")
-                                    }
-                                }
-                            }
-                            progress = progress.copy(running = false, message = "Готово. Лучшая loss: ${"%.4f".format(best)}")
-                            log("[TRAIN] Завершено: шагов $done, loss ${"%.4f".format(loss)}, лучшее ${"%.4f".format(best)}")
-                        }
+                        Text("Старт — с нуля, Дообучить — продолжить с сохранённых весов на новом корпусе.", fontSize = 11.sp, color = Color.Gray)
                         ProgressCard(progress)
                         if (lossHistory.size > 1) {
                             Card(Modifier.fillMaxWidth().height(150.dp)) {
                                 Column(Modifier.padding(10.dp)) {
-                                    Text("Loss (последние ${lossHistory.size} шагов)", fontSize = 11.sp, color = Color.Gray)
+                                    Text("Loss", fontSize = 11.sp, color = Color.Gray)
                                     Canvas(Modifier.fillMaxSize()) {
                                         val maxLoss = (lossHistory.maxOrNull() ?: 1f).coerceAtLeast(0.5f)
                                         val dx = size.width / (lossHistory.size - 1)
@@ -446,8 +594,7 @@ fun NeoForgeApp() {
                             if (sample == null) { log("[CHECK] Нужен текст"); return@Button }
                             scope.launch {
                                 val report = withContext(Dispatchers.Default) {
-                                    val model = modelRef.value ?: NexusModel(NexusConfig(contextLength = 64))
-                                    model.gradientCheck(sample)
+                                    (modelRef.value ?: NexusModel(NexusConfig(contextLength = 64))).gradientCheck(sample)
                                 }
                                 log("[GRADIENT CHECK]\n$report")
                             }
@@ -456,7 +603,7 @@ fun NeoForgeApp() {
                         }
                         HorizontalDivider()
                         Text("Живой лог операций", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        Card(Modifier.fillMaxWidth().height(130.dp)) {
+                        Card(Modifier.fillMaxWidth().height(160.dp)) {
                             Box(Modifier.fillMaxSize().background(Color(0xFF090C10), RoundedCornerShape(8.dp)).padding(8.dp)) {
                                 LazyColumn {
                                     items(logs) { Text(it, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = Color(0xFF8B949E)) }
@@ -464,14 +611,15 @@ fun NeoForgeApp() {
                             }
                         }
                     }
-                    2 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("3. Инференс обученной модели", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+
+                    3 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Инференс", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                         OutlinedTextField(inferencePrompt, { inferencePrompt = it }, label = { Text("Промпт") }, modifier = Modifier.fillMaxWidth())
                         Text("Temperature: ${"%.2f".format(temperature)}")
                         Slider(temperature, { temperature = it }, valueRange = 0.1f..1.5f)
                         Button(onClick = {
                             val model = modelRef.value
-                            if (model == null) { generation = "Модель ещё не обучена. Сначала запусти обучение."; return@Button }
+                            if (model == null) { generation = "Модель не обучена"; return@Button }
                             scope.launch {
                                 val result = withContext(Dispatchers.Default) {
                                     val ids = NexusTokenizer.encodeWithBos(inferencePrompt, model.config.contextLength)
@@ -484,18 +632,31 @@ fun NeoForgeApp() {
                         Card(Modifier.fillMaxWidth()) {
                             Text(generation.ifEmpty { "Результат появится здесь…" }, Modifier.padding(14.dp), fontFamily = FontFamily.Monospace, fontSize = 13.sp)
                         }
-                    }
-
-                    3 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("4. Экспорт и импорт GGUF", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        Text("Экспорт сохраняет обученную mini-Llama как настоящий GGUF (архитектура llama, полный tokenizer и метаданные). Такой файл открывается в llama.cpp, Ollama и LM Studio. Модель небольшая (~${formatCount((NexusConfig(vocabSize = 259, dim = spec.dim, layers = spec.layers, heads = spec.heads, ffnDim = spec.ffn).parameterCount))} параметров), поэтому вывод будет простым — это проверка совместимости, а не полноценная LLM.", fontSize = 12.sp, color = Color.Gray)
+                        HorizontalDivider()
+                        Text("Сохранение и GGUF", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text(savedModelInfo, fontSize = 11.sp, color = Color.Gray)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { saveModel() }, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Default.Save, null); Spacer(Modifier.width(8.dp)); Text("Сохранить")
+                            }
+                            OutlinedButton(onClick = {
+                                val loaded = NexusModelStore.load(modelFile, config())
+                                if (loaded == null) {
+                                    savedModelInfo = "Нет подходящего файла для этой архитектуры"
+                                    log("[MODEL] Загрузка не удалась: архитектура изменилась")
+                                } else {
+                                    modelRef.value = loaded
+                                    savedModelInfo = "Загружено: ${loaded.trainedSteps} шагов"
+                                    log("[MODEL] Загружена сохранённая модель")
+                                }
+                            }, modifier = Modifier.weight(1f)) { Text("Загрузить") }
+                        }
+                        Text("GGUF экспортируется с именем «$modelName» — оно попадёт в general.name, и его видно в llama.cpp/Ollama.", fontSize = 12.sp, color = Color.Gray)
                         Button(onClick = {
                             val model = modelRef.value
-                            if (model == null) { exportStatus = "Сначала обучи модель"; return@Button }
+                            if (model == null) { exportStatus = "Сначала обучи или загрузи модель"; return@Button }
                             scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    NexusGgufWriter.export(context, model, "NeoForge-${spec.label.replace(' ', '_')}")
-                                }
+                                val result = withContext(Dispatchers.IO) { NexusGgufWriter.export(context, model, modelName) }
                                 result.onSuccess { path ->
                                     val size = NexusGgufWriter.lastExportBytes
                                     exportStatus = "Сохранено: $path (${size / (1024 * 1024)} МБ)"
@@ -507,11 +668,10 @@ fun NeoForgeApp() {
                                 }
                             }
                         }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.Upload, null); Spacer(Modifier.width(8.dp)); Text("Экспортировать в llama.cpp GGUF")
+                            Icon(Icons.Default.Upload, null); Spacer(Modifier.width(8.dp)); Text("Скачать настоящий GGUF")
                         }
                         Text(exportStatus, fontSize = 11.sp, color = Color.Gray)
                         HorizontalDivider()
-                        Text("Импорт стороннего .gguf — копирует файл в Downloads без изменений байтов, чтобы его можно было открыть в llama.cpp.", fontSize = 12.sp, color = Color.Gray)
                         Button(onClick = { ggufPicker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.FileOpen, null); Spacer(Modifier.width(8.dp)); Text("Импортировать .gguf")
                         }
@@ -520,21 +680,28 @@ fun NeoForgeApp() {
 
                     else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Железо и ограничения", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                        val config = NexusConfig(vocabSize = 259, dim = spec.dim, layers = spec.layers, heads = spec.heads, ffnDim = spec.ffn)
+                        val active = config()
                         SpecRow("Архитектура", "Llama-совместимая (RMSNorm + RoPE + SwiGLU)")
-                        SpecRow("Параметры", formatCount(config.parameterCount))
-                        SpecRow("Вес, F32", "${config.parameterCount * 4 / (1024 * 1024)} МБ")
-                        SpecRow("Память при обучении", "~${config.liveTensorBytes / (1024 * 1024)} МБ (веса + градиенты + Adam)")
-                        SpecRow("Контекст", "${config.contextLength} токенов")
-                        SpecRow("Словарь", "${NexusTokenizer.VOCAB_SIZE} байтовых токенов")
-                        SpecRow("Процессор", "Poco X6 Pro, CPU-потоки")
-                        SpecRow("Ограничение", "Большие LLM (1B+) на телефоне не обучаются; для них используй облако")
+                        SpecRow("Параметры", formatCount(active.parameterCount))
+                        SpecRow("Вес, F32", "${active.parameterCount * 4 / (1024 * 1024)} МБ")
+                        SpecRow("Память при обучении", "~${active.liveTensorBytes / (1024 * 1024)} МБ")
+                        SpecRow("Контекст", "${active.contextLength} токенов")
+                        SpecRow("Словарь", "${active.vocabSize} байтовых токенов")
+                        SpecRow("Дообучение", "Сохранение весов в память приложения + продолжение")
+                        SpecRow("Ограничение", "Модели 1B+ на телефоне не обучаются")
                     }
                 }
             }
         }
     }
 }
+
+private fun recomputeSavedInfo(context: Context, file: File, config: NexusConfig): String =
+    when {
+        !file.exists() -> "Сохранённой модели нет"
+        NexusModelStore.load(file, config) == null -> "Сохранённая модель не подходит под архитектуру"
+        else -> "Сохранённая модель совместима с текущей архитектурой"
+    }
 
 @Composable
 private fun StatCard(title: String, value: String, modifier: Modifier = Modifier) {
@@ -559,7 +726,7 @@ private fun ProgressCard(progress: TrainingProgress) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(progress.message, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(progress.stage, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 Text("${progress.step}/${progress.targetSteps}", fontSize = 12.sp, color = Color.Gray)
             }
             if (progress.targetSteps > 0) {
@@ -568,12 +735,29 @@ private fun ProgressCard(progress: TrainingProgress) {
                     modifier = Modifier.fillMaxWidth()
                 )
             }
-            Text("Прогресс: ${if (progress.targetSteps == 0) 0 else progress.step * 100 / progress.targetSteps}% • эпоха ${progress.epoch}/${progress.epochs}", fontSize = 12.sp)
+            Text("Прогресс: ${if (progress.targetSteps == 0) 0 else progress.step * 100 / progress.targetSteps}% • прогон ${progress.epoch}/${progress.epochs}", fontSize = 12.sp)
             Text("Прошло: ${formatSeconds(progress.elapsedSeconds)} • осталось: ${formatSeconds(progress.remainingSeconds)}", fontSize = 12.sp)
             Text("Loss: ${"%.4f".format(progress.loss)} • лучшее: ${if (progress.bestLoss == Float.MAX_VALUE) "—" else "%.4f".format(progress.bestLoss)}", fontSize = 12.sp)
             Text("Скорость: ${"%.1f".format(progress.tokensPerSecond)} токенов/сек", fontSize = 11.sp, color = Color.Gray)
         }
     }
+}
+
+/** Parses AI output into training pairs, tolerating bullets and code fences. */
+private fun parseAiSamples(content: String): List<Pair<String, String>> {
+    val cleaned = content.replace("```", "")
+    val samples = ArrayList<Pair<String, String>>()
+    cleaned.lineSequence().forEach { raw ->
+        val line = raw.trim().trimStart('-', '*', '#', '>').trim()
+        if (!line.contains('|')) return@forEach
+        val parts = line.split('|', limit = 2)
+        if (parts.size != 2) return@forEach
+        val question = parts[0].substringAfter("Q:", parts[0]).trim().trimEnd(':').trim()
+        val answer = parts[1].substringAfter("A:", parts[1]).trim().trimEnd(':').trim()
+        if (question.length < 8 || answer.length < 12) return@forEach
+        samples.add("Вопрос: $question" to "Ответ: $answer")
+    }
+    return samples
 }
 
 private fun formatCount(value: Long): String = when {
@@ -605,26 +789,6 @@ private fun buildChunks(text: String, contextLength: Int): List<IntArray> {
     return chunks
 }
 
-/**
- * Parses AI output into training pairs. Accepts the strict `Q: ... | A: ...` lines, tolerates
- * list bullets and code fences, and drops anything that is not a usable question/answer pair.
- */
-private fun parseAiSamples(content: String): List<Pair<String, String>> {
-    val cleaned = content.replace("```", "")
-    val samples = ArrayList<Pair<String, String>>()
-    cleaned.lineSequence().forEach { raw ->
-        val line = raw.trim().trimStart('-', '*', '#', '>').trim()
-        if (!line.contains('|')) return@forEach
-        val parts = line.split('|', limit = 2)
-        if (parts.size != 2) return@forEach
-        val question = parts[0].substringAfter("Q:", parts[0]).trim().trimEnd(':').trim()
-        val answer = parts[1].substringAfter("A:", parts[1]).trim().trimEnd(':').trim()
-        if (question.length < 8 || answer.length < 12) return@forEach
-        samples.add("Вопрос: $question" to "Ответ: $answer")
-    }
-    return samples
-}
-
 private fun queryName(context: Context, uri: android.net.Uri): String? =
     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
         if (cursor.moveToFirst()) cursor.getString(0) else null
@@ -633,13 +797,13 @@ private fun queryName(context: Context, uri: android.net.Uri): String? =
 private fun readText(context: Context, uri: android.net.Uri): String =
     context.contentResolver.openInputStream(uri)?.use { stream ->
         val builder = StringBuilder()
-        val reader = stream.bufferedReader(Charsets.UTF_8)
+        val reader = stream.bufferedReader(java.nio.charset.StandardCharsets.UTF_8)
         var remaining = 400_000
         while (remaining > 0) {
-            val chunk = reader.read()
-            if (chunk < 0) break
-            builder.append(chunk.toChar())
-            remaining -= Character.charCount(chunk)
+            val character = reader.read()
+            if (character < 0) break
+            builder.append(character.toChar())
+            remaining -= Character.charCount(character)
         }
         builder.toString()
     } ?: ""
